@@ -828,6 +828,122 @@ class TestDecodeEngineKeepsItsPrefix:
         assert prefill.can_allocate(nxt) == 4
 
 
+def plain_recv_meta(batch, seq):
+    """`recv_meta` for a plain connector, whose metadata is not `multi`'s list."""
+    return batch.connector_meta_output.reqs_to_recv[seq.id]
+
+
+class TestMooncakeAloneKeepsItsPrefix:
+    """Plain `mooncake` (no shared pool, ATOM's own block pool) with
+    `ATOM_PD_RECEIVE_KEEPS_PREFIX=1`: the decode rank keeps the prefix its own
+    cache holds and is sent the pages past it. Nothing is copied in: what the
+    rank does not hold travels over Mooncake, as before."""
+
+    @pytest.fixture
+    def decode(self, engine, monkeypatch):
+        monkeypatch.setenv(KEEPS, "1")
+        sched = engine(pd_leg("kv_consumer"))
+        bm = sched.block_manager
+        assert isinstance(bm.kv, BlockPool) and not bm.kv.read_by_other_pools
+        assert not bm.copies_shared_prefixes
+        return sched
+
+    def test_the_prefix_cached_here_is_kept_and_the_rest_is_sent(
+        self, decode, received, seq_factory, caplog
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        decode.add(seq)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch, _ = decode.schedule()
+
+        assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        # Claimed, so nothing evicts or reuses them while the receive runs.
+        assert seq.num_cached_tokens == 16
+        assert list(seq.block_table[:4]) == mine
+        assert all(bm.kv.is_used(block_id) for block_id in mine)
+        assert not set(seq.block_table[4:]) & set(mine)
+        meta = plain_recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 4 and meta.receive_keeps_prefix
+        assert list(meta.local_block_ids) == list(seq.block_table)
+        # No pool was asked: every kept page was held here.
+        assert seq.shared_prefix_local_blocks == -1
+        (line,) = receive_lines(caplog)
+        assert line == (
+            f"PD receive req {seq.id}: prefix kept, 4 of 7 pages kept (4 held "
+            "here, 0 copied from other pools), 3 from the producer"
+        )
+
+    def test_a_prompt_new_to_this_rank_is_received_whole(
+        self, decode, received, caplog
+    ):
+        seq = received(TOKENS)
+        decode.add(seq)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch, _ = decode.schedule()
+        assert seq.num_cached_tokens == 0
+        meta = plain_recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 0 and not meta.receive_keeps_prefix
+        (line,) = receive_lines(caplog)
+        assert f"PD receive req {seq.id}: whole, 0 of 7 pages kept" in line
+        assert line.endswith("7 from the producer")
+
+    def test_what_arrived_decodes_on_the_kept_prefix(
+        self, decode, received, seq_factory
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        decode.add(seq)
+        decode.schedule()
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        batch, _ = decode.schedule()
+
+        assert seq.id in batch.req_ids and batch.total_tokens_num_prefill == 0
+        assert seq.replay is None and not batch.replaying
+        assert seq.token_ids[len(TOKENS)] == 42
+        # The four kept pages stay the cache's one copy; the two full pages
+        # that arrived are published where they landed.
+        chain = umbp_pool_hashes(bm, seq)
+        assert [bm.kv.lookup(h) for h in chain] == mine + list(seq.block_table[4:6])
+
+    def test_the_reported_hit_stays_the_prefills(self, decode, received, seq_factory):
+        bm = decode.block_manager
+        compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        assert seq.prefix_cache_hit_tokens == 0
+        decode.add(seq)
+        decode.schedule()
+        assert seq.num_cached_tokens == 16
+        assert seq.prefix_cache_hit_tokens == 0
+
+    def test_a_producer_naming_too_few_pages_is_received_whole(
+        self, decode, received, seq_factory
+    ):
+        bm = decode.block_manager
+        compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS, remote_block_ids=list(range(6)))
+        decode.add(seq)
+        batch, _ = decode.schedule()
+        # As without the switch on this pool: the hit is claimed and the
+        # producer writes every page, the claimed ones with the same bytes.
+        meta = plain_recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 0 and not meta.receive_keeps_prefix
+
+    def test_switched_off_every_page_is_sent(self, engine, received, seq_factory):
+        sched = engine(pd_leg("kv_consumer"))
+        bm = sched.block_manager
+        compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        sched.add(seq)
+        batch, _ = sched.schedule()
+        assert seq.num_cached_tokens == 16
+        assert plain_recv_meta(batch, seq).num_computed_blocks == 0
+
+
 class TestWhichReceivesKeepAPrefix:
     """The connector's answers with `ATOM_PD_RECEIVE_KEEPS_PREFIX=1`."""
 
