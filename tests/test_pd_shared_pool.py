@@ -15,7 +15,9 @@ Each test runs against the Python model of the UMBP service and again against
 the real one when `mori_umbp_l1` is importable (`test_umbp_l1_pool.l1`).
 """
 
+import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -613,6 +615,329 @@ class TestPrefillEngine:
         )
         producer = engine(multi("kv_producer", "p"), speculative_config=spec)
         assert not producer.use_spec and producer.mtp_k == 0
+
+
+KEEPS = "ATOM_PD_RECEIVE_KEEPS_PREFIX"
+
+
+def receive_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("PD receive req ")
+    ]
+
+
+class TestDecodeEngineKeepsItsPrefix:
+    """`multi[mooncake kv_consumer, umbp_pool]` with
+    `ATOM_PD_RECEIVE_KEEPS_PREFIX=1`: a request with per-request state keeps
+    the prefix this rank holds, copies in what other pools hold of the rest,
+    and is sent the pages past that, with its state slot and SWA ring."""
+
+    @pytest.fixture
+    def decode(self, engine, monkeypatch):
+        monkeypatch.setenv(KEEPS, "1")
+        return engine(multi("kv_consumer", "d"))
+
+    def admit(self, decode, seq):
+        """Passes until `seq` is parked for its receive; the batch of the pass
+        that parked it. A copy that outlasts a pass's wait lands between two."""
+        bm = decode.block_manager
+        decode.add(seq)
+        deadline = time.monotonic() + 10
+        while True:
+            batch, _ = decode.schedule()
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                return batch
+            assert time.monotonic() < deadline, "never parked for its receive"
+            land(bm, seq)
+
+    def test_the_prefix_held_here_is_kept_and_the_rest_is_sent(
+        self, decode, received, seq_factory, caplog
+    ):
+        bm = decode.block_manager
+        # The previous turn left its blocks cached here; no other pool holds
+        # more of this prompt.
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+
+        # The four blocks cached here are this request's prefix, claimed and
+        # not written: the producer is told to start past them.
+        assert seq.num_cached_tokens == 16
+        assert list(seq.block_table[:4]) == mine
+        assert all(bm.kv.is_used(block_id) for block_id in mine)
+        assert len(seq.block_table) == 7
+        assert not set(seq.block_table[4:]) & set(mine)
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 4
+        assert meta.receive_keeps_prefix
+        # The worker slices the table it is handed by that offset.
+        assert list(meta.local_block_ids) == list(seq.block_table)
+        assert bm.kv.umbp.blocks_fetched == 0
+        (line,) = receive_lines(caplog)
+        assert line == (
+            f"PD receive req {seq.id}: prefix kept, 4 of 7 pages kept (4 held "
+            "here, 0 copied from other pools), 3 from the producer"
+        )
+
+    def test_what_the_prefill_rank_holds_is_copied_in_not_sent(
+        self, decode, engine, received, seq_factory, caplog
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        # The prefill rank that ran this request published its whole prompt.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        asked = []
+        count_fetches(bm, asked)
+
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+
+        # Asked for the two blocks past the four held here, never the last.
+        assert asked == [2] and bm.kv.umbp.blocks_fetched == 2
+        assert seq.shared_prefix_local_blocks == 4
+        assert seq.num_cached_tokens == 24
+        assert list(seq.block_table[:4]) == mine
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 6 and meta.receive_keeps_prefix
+        # One page is left for the producer: the prompt's last, which no walk
+        # matches, and the state slot with it.
+        assert len(seq.block_table) - meta.num_computed_blocks == 1
+        (line,) = receive_lines(caplog)
+        assert "6 of 7 pages kept (4 held here, 2 copied from other pools)" in line
+        assert line.endswith("1 from the producer")
+
+    def test_a_prompt_new_to_this_rank_comes_from_the_pool(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS)
+        batch = self.admit(decode, seq)
+        assert bm.kv.umbp.blocks_fetched == 6
+        assert seq.num_cached_tokens == 24
+        assert recv_meta(batch, seq).num_computed_blocks == 6
+
+    def test_a_prompt_nobody_holds_is_received_whole(self, decode, received, caplog):
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+        assert seq.num_cached_tokens == 0
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 0 and not meta.receive_keeps_prefix
+        (line,) = receive_lines(caplog)
+        assert f"PD receive req {seq.id}: whole, 0 of 7 pages kept" in line
+        assert line.endswith("7 from the producer")
+
+    def test_what_arrived_decodes_on_the_kept_prefix(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        copied = list(seq.block_table[4:6])
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        batch, _ = decode.schedule()
+
+        # Its first decode, on the STATE slot the producer filled: no prefill
+        # forward ran here and nothing replays over it, hit or no hit.
+        assert seq.id in batch.req_ids and batch.total_tokens_num_prefill == 0
+        assert seq.replay is None and not batch.replaying
+        assert seq.state_slot >= 0
+        assert seq.token_ids[len(TOKENS)] == 42
+        # The prompt's blocks are indexed once each, where they were: the four
+        # held here, the two copied in. Nothing was published a second time.
+        chain = umbp_pool_hashes(bm, seq)
+        assert [bm.kv.lookup(h) for h in chain] == mine + copied
+        assert list(seq.block_table[:6]) == mine + copied
+
+    def test_parked_for_its_receive_it_copies_nothing_more(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        asked = []
+        count_fetches(bm, asked)
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        assert asked == [6]
+        # Holding its blocks, the request asks the pool for nothing on the
+        # passes it waits through, and is not held back for a copy afterwards.
+        for _ in range(3):
+            decode.schedule()
+        assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        assert asked == [6] and not bm.shared_prefix_pending(seq)
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        batch, _ = decode.schedule()
+        assert seq.id in batch.req_ids
+        assert asked == [6] and bm.kv.umbp.blocks_fetched == 6
+
+    def test_the_reported_hit_stays_the_prefills(
+        self, decode, engine, received, seq_factory
+    ):
+        # The prefill computed this prompt in full; its pages are copied in
+        # here from the prefill rank's pool, which is not a cache hit to report.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS)
+        assert seq.prefix_cache_hit_tokens == 0
+        self.admit(decode, seq)
+        assert seq.num_cached_tokens == 24
+        assert seq.prefix_cache_hit_tokens == 0
+
+    def test_a_producer_naming_too_few_pages_is_received_whole(
+        self, decode, received, seq_factory
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        # Six source pages for a prompt of seven: a hit of six would leave the
+        # worker no valid offset, and it would write every page. So no hit.
+        seq = received(TOKENS, remote_block_ids=list(range(6)))
+        batch = self.admit(decode, seq)
+        assert seq.num_cached_tokens == 0
+        assert not set(seq.block_table) & set(mine)
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 0 and not meta.receive_keeps_prefix
+
+    def test_another_rank_reads_the_prefix_while_it_is_kept(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        # Parked for its receive, the request holds the four published blocks
+        # and nothing writes them: another rank copies them out meanwhile.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        nxt = seq_factory(TOKENS[:16] + [100, 101], block_size=BLOCK)
+        assert prefill.shared_prefix_pending(nxt)
+        land(prefill, nxt)
+        assert prefill.can_allocate(nxt) == 4
+
+
+class TestWhichReceivesKeepAPrefix:
+    """The connector's answers with `ATOM_PD_RECEIVE_KEEPS_PREFIX=1`."""
+
+    @pytest.fixture
+    def consumer(self, mooncake, monkeypatch):
+        monkeypatch.setenv(KEEPS, "1")
+        return TestWhichReceivesRewriteAPrefix().connector(mooncake, "kv_consumer")
+
+    def test_a_request_with_state_skips_the_prefix_it_holds(self, consumer, received):
+        seq = received(range(20))
+        assert not consumer.receive_rewrites_prefix(seq)
+        seq.block_table = [0, 1, 2, 3, 4]
+        seq.num_cached_tokens = 12
+        consumer.update_state_after_alloc(seq)
+        params = seq.kv_transfer_params
+        assert params["num_computed_blocks"] == 3
+        assert params["receive_keeps_prefix"] is True
+
+    def test_without_a_hit_nothing_is_marked(self, consumer, received):
+        seq = received(range(20))
+        seq.block_table = [0, 1, 2, 3, 4]
+        consumer.update_state_after_alloc(seq)
+        assert seq.kv_transfer_params["num_computed_blocks"] == 0
+        assert "receive_keeps_prefix" not in seq.kv_transfer_params
+
+    def test_pages_that_do_not_line_up_are_still_received_whole(
+        self, consumer, received
+    ):
+        assert consumer.receive_rewrites_prefix(received(range(20), block_size=8))
+
+    def test_a_chunked_transfer_is_left_as_it_was(self, consumer, received):
+        seq = received(range(20), chunked_transfer=True, remote_block_ids=[])
+        assert consumer.receive_rewrites_prefix(seq)
+
+    def test_too_few_source_pages_for_the_largest_hit(self, consumer, received):
+        # A prompt of 5 pages can hit 4; 4 source pages leave that no offset.
+        assert consumer.receive_rewrites_prefix(
+            received(range(20), remote_block_ids=[0, 1, 2, 3])
+        )
+        assert not consumer.receive_rewrites_prefix(
+            received(range(20), remote_block_ids=[0, 1, 2, 3, 4])
+        )
+
+    def test_a_summary_line_every_so_many_receives(
+        self, consumer, received, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(type(consumer), "_RECEIVE_SUMMARY_EVERY", 2)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            for cached in (12, 0, 8):
+                seq = received(range(20))
+                seq.block_table = [0, 1, 2, 3, 4]
+                seq.num_cached_tokens = cached
+                consumer.update_state_after_alloc(seq)
+        summaries = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("PD receives, last ")
+        ]
+        # Never asked of other pools (no pool here): all of a hit was held.
+        assert summaries == [
+            "PD receives, last 2: 1 kept a prefix; pages held here 3, copied "
+            "from other pools 0, from the producer 7"
+        ]
+        assert len(receive_lines(caplog)) == 3
+
+    def test_paged_kv_alone_is_unchanged(self, consumer, received):
+        seq = received(range(20))
+        seq.has_per_req_cache = False
+        assert not consumer.receive_rewrites_prefix(seq)
+        seq.block_table = [0, 1, 2, 3, 4]
+        seq.num_cached_tokens = 12
+        consumer.update_state_after_alloc(seq)
+        assert seq.kv_transfer_params["num_computed_blocks"] == 3
+        assert "receive_keeps_prefix" not in seq.kv_transfer_params
+
+
+class TestWorkerRefusesAFullTransferOverAKeptPrefix:
+    def worker(self, mooncake):
+        c = mooncake.MooncakeConnector.__new__(mooncake.MooncakeConnector)
+        c.is_producer = False
+        c.tp_size, c.tp_rank, c.pp_size = 1, 0, 1
+        c._completion_lock = threading.Lock()
+        c.failed_recving = set()
+        return c
+
+    def meta(self, mooncake, **params):
+        meta = mooncake.ConnectorMetadata()
+        meta.add_new_req_to_recv(
+            21,
+            [2, 9, 4, 7],
+            {
+                "transfer_id": "p-21",
+                "remote_block_ids": [0, 1, 2, 3],
+                "remote_host": "cpu",
+                "remote_handshake_port": 6301,
+                "tp_size": 1,
+                **params,
+            },
+        )
+        return meta
+
+    def test_an_offset_it_cannot_honour_fails_the_receive(self, mooncake, caplog):
+        c = self.worker(mooncake)
+        # Four pages claimed as a prefix of a four-page table: the offset is
+        # not valid, and the fallback would write all four.
+        meta = self.meta(mooncake, num_computed_blocks=4, receive_keeps_prefix=True)
+        with caplog.at_level(logging.ERROR, logger="atom"):
+            c.start_load_kv(meta)
+        assert c.failed_recving == {21}
+        assert "refusing a full transfer over the claimed prefix" in caplog.text
 
 
 class TestShareGroup:

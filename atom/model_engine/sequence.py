@@ -376,6 +376,11 @@ class Sequence:
         # starts `Config.state_replay_tokens` below it and rebuilds the state
         # there (`BlockManager.replay_start`; the forward is a `Replay`).
         self.replays_hit = False
+        # A pool the ranks share: how many leading hash blocks of the prompt
+        # this rank's pool held when the rest was asked of the other pools
+        # (`BlockManager._fetch_shared_prefix`). -1 = never asked. What a later
+        # hit has past this was copied in.
+        self.shared_prefix_local_blocks = -1
         # That replay ends past the HBM hit, at LMCache MP's KV-only reach
         # (`OffloadJointRecord.kv_only_tokens`): the connector loads that KV
         # alone first, and once it lands the forward replays below the reach.

@@ -881,6 +881,8 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
+    # Set in `__init__` from `ATOM_PD_RECEIVE_KEEPS_PREFIX`.
+    _pd_receive_keeps_prefix = False
 
     def __init__(
         self,
@@ -1223,6 +1225,10 @@ class Scheduler:
         self._prefill_arriving = False
         # Consecutive ticks this rank reported that to the delayer.
         self._arriving_ticks = 0
+        # A P/D receive of a request with per-request state takes a prefix hit
+        # here (`ATOM_PD_RECEIVE_KEEPS_PREFIX`): that hit is not the request's
+        # reported one (`_finish_prefill_admission`).
+        self._pd_receive_keeps_prefix = bool(envs.ATOM_PD_RECEIVE_KEEPS_PREFIX)
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -4686,7 +4692,18 @@ class Scheduler:
         #
         # Guard: PD decode consumer inherits hit from prefill node;
         # don't clobber with the local hit (always 0 on consumer).
-        if not seq.prefix_cache_hit_tokens:
+        #
+        # Not always 0 once a receive keeps the prefix this engine holds or
+        # copies from a shared pool: that hit says what the receive left out,
+        # which for a prompt the prefill computed in full is still most of it
+        # (its pages were copied in from the prefill rank's pool). The reported
+        # hit stays the prefill's, a 0 included.
+        pd_receive = (
+            self._pd_receive_keeps_prefix
+            and seq.has_per_req_cache
+            and (seq.kv_transfer_params or {}).get("do_remote_prefill")
+        )
+        if not seq.prefix_cache_hit_tokens and not pd_receive:
             # The gated HBM hit, not the chunk floor `allocate` may have
             # lowered `num_cached_tokens` to. `[floor, hbm)` is refilled
             # from CPU but was already resident; recording the floor makes

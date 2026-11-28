@@ -393,6 +393,12 @@ def _receive_block_offset(
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
+    # Set in `__init__` from `ATOM_PD_RECEIVE_KEEPS_PREFIX`.
+    _state_receive_keeps_prefix = False
+    # Receives, those that kept a prefix, and pages held, copied in and sent
+    # since the last summary line (`_note_receive`); None until the first.
+    _receive_tally: list[int] | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -425,6 +431,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
+        # A request with per-request state keeps the prefix this rank holds
+        # and receives the pages past it (`_receive_prefix`).
+        self._state_receive_keeps_prefix = bool(envs.ATOM_PD_RECEIVE_KEEPS_PREFIX)
 
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
@@ -459,9 +468,34 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # A full transfer still pairs blocks at this ratio: the producer
         # checks its source count against the destination count by it.
         factor = self.dcp_size // geometry[1]
-        if seq.has_per_req_cache:
+        if seq.has_per_req_cache and not self._keeps_prefix(seq, factor):
             return 0, factor
         return num_cached_blocks, factor
+
+    def _keeps_prefix(self, seq, factor: int) -> bool:
+        """Whether a request with per-request state skips the prefix it holds
+        (`ATOM_PD_RECEIVE_KEEPS_PREFIX`), like one with paged KV alone.
+
+        The state slot and the SWA ring are no part of the block slice: the
+        producer sends both whole whatever the offset
+        (`MooncakeConnector._execute_block_slot_transfer`), into the slot this
+        request was just given, so what a prefix hit leaves out is pages only.
+
+        Only where no hit this request can take would make the worker fall
+        back to a full transfer (`_receive_block_offset`): a full transfer
+        writes the claimed prefix too, published pages another pool may be
+        copying out. A walk never matches the last hash block of the prompt, so
+        the hit is at most one short of the prompt's pages; with the producer
+        naming more source pages than that hit needs, every offset is valid.
+        A chunked transfer names its sources later and is left as it was.
+        """
+        if not self._state_receive_keeps_prefix:
+            return False
+        params = seq.kv_transfer_params or {}
+        if params.get("chunked_transfer"):
+            return False
+        most = max(0, -(-len(seq) // self.hash_block_size) - 1)
+        return most * factor < len(params.get("remote_block_ids") or ())
 
     def receive_rewrites_prefix(self, seq) -> bool:
         params = seq.kv_transfer_params or {}
@@ -690,6 +724,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 )
             params["num_computed_blocks"] = num_computed_blocks
             params["src_block_skip_factor"] = src_block_skip_factor
+            if seq.has_per_req_cache and num_computed_blocks:
+                # The pages below the offset are a claimed prefix, not this
+                # request's alone: the worker refuses the receive sooner than
+                # fall back to writing all of them (`start_load_kv`).
+                params["receive_keeps_prefix"] = True
+            self._note_receive(seq, num_computed_blocks)
             logger.debug(
                 "[SCHEDULER-CONSUMER] Queued req %s for remote KV recv "
                 "(%d blocks, %d locally cached, dst_slot=%d, src_slot=%d), "
@@ -714,6 +754,54 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 len(seq.block_table),
                 slot_index,
             )
+
+    #: Receives a summary line covers (`_note_receive`).
+    _RECEIVE_SUMMARY_EVERY = 256
+
+    def _note_receive(self, seq: Sequence, kept: int) -> None:
+        """Log what one P/D receive of a request with per-request state keeps
+        and what the producer sends: one line a request, and a summary every
+        `_RECEIVE_SUMMARY_EVERY`. Only with `ATOM_PD_RECEIVE_KEEPS_PREFIX`,
+        so the log of a run without it is unchanged.
+
+        Of the `kept` pages, those this rank's pool held when the request
+        first asked other pools for its prefix (`Sequence.
+        shared_prefix_local_blocks`) were here already; the rest of the hit
+        was copied in from another pool.
+        """
+        if not (self._state_receive_keeps_prefix and seq.has_per_req_cache):
+            return
+        pages = len(seq.block_table)
+        local = getattr(seq, "shared_prefix_local_blocks", -1)
+        held = kept if local < 0 else min(kept, local)
+        copied = kept - held
+        sent = pages - kept
+        logger.info(
+            "PD receive req %s: %s, %d of %d pages kept (%d held here, %d "
+            "copied from other pools), %d from the producer",
+            seq.id,
+            "prefix kept" if kept else "whole",
+            kept,
+            pages,
+            held,
+            copied,
+            sent,
+        )
+        tally = self._receive_tally
+        if tally is None:
+            tally = self._receive_tally = [0, 0, 0, 0, 0]
+        tally[0] += 1
+        tally[1] += bool(kept)
+        tally[2] += held
+        tally[3] += copied
+        tally[4] += sent
+        if tally[0] >= self._RECEIVE_SUMMARY_EVERY:
+            logger.info(
+                "PD receives, last %d: %d kept a prefix; pages held here %d, "
+                "copied from other pools %d, from the producer %d",
+                *tally,
+            )
+            self._receive_tally = None
 
     def request_finished(self, seq: Sequence) -> None:
         params = getattr(seq, "kv_transfer_params", None) or {}
@@ -1950,6 +2038,26 @@ class MooncakeConnector(KVConnectorBase):
                 src_block_skip_factor,
                 meta.chunked_transfer,
             )
+            if meta.receive_keeps_prefix and off != meta.num_computed_blocks:
+                # The scheduler claimed `num_computed_blocks` pages as a
+                # prefix hit: published pages, in a pool other pools may read.
+                # A full transfer would rewrite them under a reader. The
+                # scheduler admits such a hit only where the offset is valid
+                # (`MooncakeConnectorScheduler._keeps_prefix`), so this is a
+                # disagreement between the two, and the request fails.
+                logger.error(
+                    "PD receive req %s: prefix offset %d of %d destination "
+                    "pages is not valid against %d source pages (skip %d); "
+                    "refusing a full transfer over the claimed prefix",
+                    req_id,
+                    meta.num_computed_blocks,
+                    len(meta.local_block_ids),
+                    len(remote_block_ids),
+                    src_block_skip_factor,
+                )
+                with self._completion_lock:
+                    self.failed_recving.add(req_id)
+                continue
             dst_block_ids = meta.local_block_ids[off:]
             src_block_ids = remote_block_ids[off * src_block_skip_factor :]
 

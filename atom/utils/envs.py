@@ -243,6 +243,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # line, so D parses the body while P works. 0 = route answers 404 and the
     # router falls back to its serial relay.
     "ATOM_PD_LATE_KV": lambda: _flag_env("ATOM_PD_LATE_KV", "0"),
+    # Mooncake P/D decode side, a model with per-request state (DeepSeek-V4.1,
+    # Kimi-K3): keep the prompt prefix this rank's pool already holds, or can
+    # copy from a pool it shares with other ranks (`umbp_pool`), and have the
+    # prefill send only the pages past it, plus the request's state slot and
+    # SWA ring, which always travel whole. 0 = every page of the request is
+    # sent, into fresh pages in a shared pool.
+    "ATOM_PD_RECEIVE_KEEPS_PREFIX": lambda: _flag_env(
+        "ATOM_PD_RECEIVE_KEEPS_PREFIX", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

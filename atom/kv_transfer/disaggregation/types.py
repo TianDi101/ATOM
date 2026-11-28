@@ -618,6 +618,10 @@ class ReqMeta:
     # producer and consumer share a DCP world, consumer dcp_size when the
     # producer is unsharded.
     src_block_skip_factor: int = 1
+    # The skipped blocks are a prefix hit of a request with per-request state:
+    # the consumer worker fails the receive rather than fall back to a full
+    # transfer, which would rewrite them.
+    receive_keeps_prefix: bool = False
     # The request's SWA ring slot, as a one-element list so it zips with the
     # region loop like block ids do. Empty for backends with no SWA state.
     local_swa_block_ids: list[int] = field(default_factory=list)
@@ -720,6 +724,7 @@ class ConnectorMetadata:
             remote_slot_index=kv_transfer_params.get("remote_slot_index", -1),
             num_computed_blocks=kv_transfer_params.get("num_computed_blocks", 0),
             src_block_skip_factor=kv_transfer_params.get("src_block_skip_factor", 1),
+            receive_keeps_prefix=bool(kv_transfer_params.get("receive_keeps_prefix")),
             chunked_transfer=kv_transfer_params.get("chunked_transfer", False),
             num_prompt_tokens=kv_transfer_params.get("num_prompt_tokens", 0),
             prefill_handoff=kv_transfer_params.get("prefill_handoff"),
